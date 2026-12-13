@@ -76,27 +76,36 @@
     pulseDepth.gain.setTargetAtTime(level * 0.5, t, 0.2);
   }
 
-  function playBlip(pitch) {
+  function playBlip(pitch, vol = 0.2, decay = 0.5) {
+    if (!audioCtx) return;
     const t = audioCtx.currentTime;
     const osc = audioCtx.createOscillator();
     const gain = audioCtx.createGain();
     osc.type = 'sine';
     osc.frequency.setValueAtTime(pitch, t);
-    gain.gain.setValueAtTime(0.2, t);
-    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.5);
+    gain.gain.setValueAtTime(vol, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + decay);
     osc.connect(gain);
     gain.connect(audioCtx.destination);
     osc.start(t);
-    osc.stop(t + 0.6);
+    osc.stop(t + decay + 0.1);
   }
 
   const WAVELENGTH = 200;
   const NOTE_SPEED = 60;   // pixels per second
   const MAX_NOTES = 40;
+  const HOVER_RADIUS = 14; // how close the mouse must be to a dot to read its Hz
+  const JUST_DROPPED_TIME = 1.5; // seconds the newest note shows its Hz after you drop it
+  // C major pentatonic, in semitones above the base note: notes snap here so drops sound like a tune
+  const PENTATONIC = [0, 2, 4, 7, 9];
   let time = 0;
   let lastFrame = null;
+  // counts tide pulse beats; each whole number crossed is one beat
+  let beatClock = 0;
   const notes = [];
   const ripples = [];
+  // where the mouse is over the canvas; far away when it is not
+  let mouseX = -999, mouseY = -999;
 
   // the wave height the water is aiming for: calm at new moon, tall swells at full moon
   function amplitudeTarget() {
@@ -109,12 +118,36 @@
     return height * 0.7 + Math.sin((x + t * 100) / WAVELENGTH) * ampNow;
   }
 
-  // higher in the water column = higher pitch (about 220 Hz at the bottom, up to 1250 Hz near the top)
+  // snap a raw frequency to the nearest pentatonic step, keeping the octave
+  function snapToPentatonic(hz) {
+    const semis = 12 * Math.log2(hz / 220);
+    const octave = Math.floor(semis / 12);
+    const within = semis - octave * 12;
+    let best = PENTATONIC[0], bestDist = Infinity;
+    for (const s of PENTATONIC) {
+      const d = Math.abs(within - s);
+      if (d < bestDist) { bestDist = d; best = s; }
+    }
+    return 220 * Math.pow(2, (octave * 12 + best) / 12);
+  }
+
+  // higher in the water column = higher pitch (about 220 Hz at the bottom, up to 1250 Hz near the top), snapped to the scale
   function pitchForHeight(y) {
     const top = height * 0.7 - ampNow;
     const span = Math.max(1, height - top);
     const rel = Math.min(1, Math.max(0, 1 - (y - top) / span));
-    return 220 * Math.pow(2, rel * 2.5);
+    return snapToPentatonic(220 * Math.pow(2, rel * 2.5));
+  }
+
+  // on every tide pulse beat, softly re-ping each note in view and make its dot flash
+  function onTideBeat() {
+    if (!audioCtx) return;
+    for (const note of notes) {
+      if (note.x < 0 || note.x > width) continue;
+      playBlip(note.pitch, 0.05, 0.8);
+      note.flash = 1;
+      ripples.push({ x: note.x, y: note.y, age: 0 });
+    }
   }
 
   function drawMoon(p) {
@@ -137,12 +170,35 @@
     ctx.fill();
   }
 
+  // a small dark pill with the Hz text on it, so the label reads clearly over the water
+  function drawHzLabel(note, flipLeft, alpha) {
+    const text = Math.round(note.pitch) + ' Hz';
+    ctx.font = '11px sans-serif';
+    const tw = ctx.measureText(text).width;
+    const lx = flipLeft ? note.x - 12 : note.x + 12;
+    const ly = note.y + 4;
+    const left = flipLeft ? lx - tw - 6 : lx - 4;
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = 'rgba(8,20,38,0.78)';
+    ctx.beginPath();
+    ctx.roundRect ? ctx.roundRect(left, ly - 13, tw + 8, 17, 6) : ctx.rect(left, ly - 13, tw + 8, 17);
+    ctx.fill();
+    ctx.textAlign = flipLeft ? 'right' : 'left';
+    ctx.fillStyle = 'rgba(232,241,255,0.95)';
+    ctx.fillText(text, lx, ly);
+  }
+
   function draw(now) {
     if (lastFrame === null) lastFrame = now;
     const dt = Math.min(0.05, (now - lastFrame) / 1000);
     lastFrame = now;
     time += dt;
     ampNow += (amplitudeTarget() - ampNow) * Math.min(1, dt * 3);
+
+    // advance the tide pulse clock; crossing a whole number is a beat
+    const beatsBefore = Math.floor(beatClock);
+    beatClock += dt * beatsPerMinute() / 60;
+    if (Math.floor(beatClock) > beatsBefore) onTideBeat();
 
     ctx.clearRect(0, 0, width, height);
 
@@ -178,7 +234,7 @@
     ctx.lineWidth = 2;
     ctx.stroke();
 
-    // ripples where notes were dropped
+    // ripples where notes were dropped or re-pinged
     for (let i = ripples.length - 1; i >= 0; i--) {
       const r = ripples[i];
       r.age += dt;
@@ -191,25 +247,51 @@
       if (r.age >= 0.8) ripples.splice(i, 1);
     }
 
-    // notes drift along the current and ride the wave surface at their own depth
-    ctx.textAlign = 'center';
+    // notes drift along the current and ride the wave surface at their own depth.
+    // They loop: a note that drifts off the right edge dissolves and reappears from the left.
+    // Hz text is hidden by default: it only shows when the mouse is over a dot, or right after you drop a note
+    ctx.font = '11px sans-serif';
+    ctx.textBaseline = 'alphabetic';
     for (const note of notes) {
       note.x += NOTE_SPEED * dt;
+      if (note.x > width + 12) note.x -= width + 24;
       note.y = surfaceY(note.x, time) + note.depth;
+      note.flash = Math.max(0, note.flash - dt * 2.5);
+      note.labelTimer = Math.max(0, (note.labelTimer || 0) - dt);
+      // fade out near the right edge, fade back in after the left edge
+      const alpha = Math.max(0, Math.min(1, (width - 12 - note.x) / 60, (note.x + 12) / 40));
+      if (alpha <= 0.01) continue;
+      ctx.globalAlpha = alpha;
+      const r = 6 + note.flash * 4;
       ctx.fillStyle = note.color;
       ctx.beginPath();
-      ctx.arc(note.x, note.y, 6, 0, Math.PI * 2);
+      ctx.arc(note.x, note.y, r, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = 'rgba(232,241,255,0.75)';
-      ctx.font = '11px sans-serif';
-      ctx.fillText(Math.round(note.pitch) + ' Hz', note.x, note.y - 10);
+      if (note.flash > 0.01) {
+        ctx.strokeStyle = `rgba(255,255,255,${note.flash * 0.8})`;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+      const hovered = Math.hypot(note.x - mouseX, note.y - mouseY) < HOVER_RADIUS;
+      if (hovered || note.labelTimer > 0) {
+        const flipLeft = note.x > width - 70;
+        drawHzLabel(note, flipLeft, alpha);
+      }
     }
-    for (let i = notes.length - 1; i >= 0; i--) {
-      if (notes[i].x > width + 10) notes.splice(i, 1);
-    }
+    ctx.globalAlpha = 1;
 
     requestAnimationFrame(draw);
   }
+
+  canvas.addEventListener('mousemove', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    mouseX = e.clientX - rect.left;
+    mouseY = e.clientY - rect.top;
+  });
+  canvas.addEventListener('mouseleave', () => {
+    mouseX = -999;
+    mouseY = -999;
+  });
 
   canvas.addEventListener('click', (e) => {
     if (!audioCtx) startAudio();
@@ -227,11 +309,14 @@
       depth: depth,
       y: noteY,
       pitch: pitch,
+      flash: 0,
+      labelTimer: JUST_DROPPED_TIME,
       color: `hsl(${Math.random() * 360},80%,65%)`
     });
     if (notes.length > MAX_NOTES) notes.shift();
     ripples.push({ x: x, y: surf, age: 0 });
-    info.textContent = `Note at ${Math.round(pitch)} Hz. Higher in the water means a higher note. Drop another one.`;
+    const splash = y < surf ? 'Splash! Click lower for deeper, lower notes. ' : '';
+    info.textContent = splash + `Note at ${Math.round(pitch)} Hz, snapped to the scale. Hover a dot to read its pitch. Drop another one.`;
   });
 
   startBtn.addEventListener('click', startAudio);
