@@ -22,9 +22,23 @@
 
   const phase = () => parseFloat(phaseSlider.value) / 100;
 
+  // share of the moon's disc that is lit, from the same dark-disc offset that drawMoon() uses
+  // (two equal circles of radius 1 whose centres are k apart: lit = 1 - overlap / pi)
+  function darkOffset(p) {
+    return 0.12 + 1.88 * Math.pow(p, 1.4);
+  }
+  function litFraction(p) {
+    const k = darkOffset(p);
+    if (k >= 2) return 1;
+    const h = k / 2;
+    const overlap = 2 * Math.acos(h) - h * Math.sqrt(4 - k * k);
+    return 1 - overlap / Math.PI;
+  }
+
   function updateLabel() {
     const p = phase();
-    phaseLabel.textContent = p < 0.03 ? 'new moon' : (p > 0.97 ? 'full moon' : Math.round(p * 100) + '% lit');
+    const lit = Math.round(litFraction(p) * 100);
+    phaseLabel.textContent = p < 0.03 ? 'new moon' : (p > 0.97 ? 'full moon' : lit + '% lit');
   }
 
   let audioCtx = null, droneOsc = null, droneGain = null, pulseOsc = null, pulseDepth = null;
@@ -114,6 +128,8 @@
   let lastFrame = null;
   // counts tide pulse beats; each whole number crossed is one beat
   let beatClock = 0;
+  // 1 right after each tide beat, fading back to 0 so the moon visibly pulses with the tide
+  let moonFlash = 0;
   const notes = [];
   const ripples = [];
   // where the mouse is over the canvas; far away when it is not
@@ -162,8 +178,9 @@
     if (ripples.length > MAX_RIPPLES) ripples.shift();
   }
 
-  // on every tide pulse beat, softly re-ping each note in view and make its dot flash
+  // on every tide pulse beat, the moon flashes and each note in view is softly re-pinged and its dot flashes
   function onTideBeat() {
+    moonFlash = 1;
     if (!audioCtx) return;
     for (const note of notes) {
       if (!noteOnScreen(note)) continue;
@@ -173,15 +190,16 @@
     }
   }
 
-  function drawMoon(p) {
+  function drawMoon(p, flash) {
     const mx = width * 0.8;
     const my = height * 0.2;
     const r = 26 + p * 10;
-    // a wide halo that gets brighter and reaches further out as the moon fills; never fully invisible
-    const haloR = r * (2.6 + p * 1.8);
+    // a wide halo that gets brighter and reaches further out as the moon fills; never fully invisible.
+    // each tide beat adds a bright flash to the halo, which fades back out
+    const haloR = r * (2.6 + p * 1.8 + flash * 0.4);
     const glow = ctx.createRadialGradient(mx, my, r * 0.5, mx, my, haloR);
-    glow.addColorStop(0, `rgba(255,255,210,${0.4 + p * 0.5})`);
-    glow.addColorStop(0.45, `rgba(255,250,200,${0.12 + p * 0.25})`);
+    glow.addColorStop(0, `rgba(255,255,210,${Math.min(1, 0.4 + p * 0.5 + flash * 0.35)})`);
+    glow.addColorStop(0.45, `rgba(255,250,200,${Math.min(1, 0.12 + p * 0.25 + flash * 0.15)})`);
     glow.addColorStop(1, 'rgba(255,255,210,0)');
     ctx.fillStyle = glow;
     ctx.beginPath();
@@ -193,8 +211,9 @@
     ctx.arc(mx, my, r, 0, Math.PI * 2);
     ctx.fill();
     // phases: a dark disc, clipped to the moon, slides across it. Close to centre it hides almost
-    // all of the moon (thin crescent at new moon); pushed fully to the right it uncovers the whole disc (full moon)
-    const dark = r * (0.12 + 2.2 * p);
+    // all of the moon (thin crescent at new moon); pushed fully to the right it uncovers the whole disc (full moon).
+    // The offset is curved so the halfway slider position is about half lit (see litFraction)
+    const dark = r * darkOffset(p);
     ctx.save();
     ctx.beginPath();
     ctx.arc(mx, my, r, 0, Math.PI * 2);
@@ -242,6 +261,8 @@
     const beatsBefore = Math.floor(beatClock);
     beatClock += dt * beatsPerMinute() / 60;
     if (Math.floor(beatClock) > beatsBefore) onTideBeat();
+    // the moon flash fades out smoothly after each beat
+    moonFlash = Math.max(0, moonFlash - dt * 3);
 
     ctx.clearRect(0, 0, width, height);
 
@@ -252,7 +273,7 @@
     ctx.fillStyle = sky;
     ctx.fillRect(0, 0, width, height);
 
-    drawMoon(phase());
+    drawMoon(phase(), moonFlash);
 
     // water body under the surface
     ctx.beginPath();
@@ -371,7 +392,7 @@
       const gone = notes.splice(hit, 1)[0];
       playBlip(gone.pitch * 0.5, 0.12, 0.4);
       addRipple(gone.x, gone.y);
-      info.textContent = `Scooped the ${Math.round(gone.pitch)} Hz note out of the sea. Click empty water to drop a new one.`;
+      info.textContent = `Scooped the ${Math.round(gone.pitch)} Hz note. Click the water for another.`;
       return;
     }
 
@@ -404,11 +425,11 @@
     let overflow = '';
     if (notes.length > MAX_NOTES) {
       notes.shift();
-      overflow = 'The oldest note sank out of sight. ';
+      overflow = 'Oldest note sank. ';
     }
     addRipple(x, surf);
-    const splash = plunge > 0 ? 'Splash! Higher drops sink deeper into the water. ' : '';
-    info.textContent = splash + overflow + `Note at ${Math.round(pitch)} Hz, snapped to the scale. Click a dot to scoop it out, or drop another one.`;
+    const splash = plunge > 0 ? 'Splash! ' : '';
+    info.textContent = splash + `${Math.round(pitch)} Hz note. ` + overflow + 'Click a dot to scoop it.';
   });
 
   // 'Calm the sea' empties every note at once, with a few ripples spreading across the water
@@ -420,8 +441,8 @@
       addRipple(cx, surfaceY(cx, time));
     }
     info.textContent = count > 0
-      ? `Calmed the sea: ${count} note${count === 1 ? '' : 's'} sank out of sight. Click the water to drop new ones.`
-      : 'The sea is already calm. Click the water to drop a note.';
+      ? `Calmed: ${count} note${count === 1 ? '' : 's'} sank out of sight.`
+      : 'Already calm. Click the water to drop a note.';
   });
 
   startBtn.addEventListener('click', startAudio);
