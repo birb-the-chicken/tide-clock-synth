@@ -1,6 +1,7 @@
 (() => {
   const canvas = document.getElementById('sky');
   const startBtn = document.getElementById('startBtn');
+  const calmBtn = document.getElementById('calmBtn');
   const phaseSlider = document.getElementById('moon');
   const phaseLabel = document.getElementById('phaseLabel');
   const tempoLabel = document.getElementById('tempoLabel');
@@ -76,13 +77,19 @@
     pulseDepth.gain.setTargetAtTime(level * 0.5, t, 0.2);
   }
 
-  function playBlip(pitch, vol = 0.2, decay = 0.5) {
+  // glideFrom (optional): start a little higher and slide down to the note's pitch, like a drop falling through water
+  function playBlip(pitch, vol = 0.2, decay = 0.5, glideFrom = 0) {
     if (!audioCtx) return;
     const t = audioCtx.currentTime;
     const osc = audioCtx.createOscillator();
     const gain = audioCtx.createGain();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(pitch, t);
+    if (glideFrom > 0) {
+      osc.frequency.setValueAtTime(glideFrom, t);
+      osc.frequency.exponentialRampToValueAtTime(pitch, t + 0.3);
+    } else {
+      osc.frequency.setValueAtTime(pitch, t);
+    }
     gain.gain.setValueAtTime(vol, t);
     gain.gain.exponentialRampToValueAtTime(0.001, t + decay);
     osc.connect(gain);
@@ -94,9 +101,13 @@
   const WAVELENGTH = 200;
   const NOTE_SPEED = 60;   // pixels per second
   const MAX_NOTES = 40;
+  const MAX_RIPPLES = 80;  // keeps the splash rings from piling up forever
   const HOVER_RADIUS = 14; // how close the mouse must be to a dot to read its Hz
   const SCOOP_RADIUS = 18; // how close a click must be to a dot to scoop that note out
   const JUST_DROPPED_TIME = 1.5; // seconds the newest note shows its Hz after you drop it
+  const START_DEPTH = 6;   // every note starts just under the surface and sinks to its target depth
+  const SINK_RATE = 2;     // how quickly a note eases toward its target depth (per second)
+  const SPLASH_EVERY = 0.3; // seconds between the small rings a sinking note leaves behind
   // C major pentatonic, in semitones above the base note: notes snap here so drops sound like a tune
   const PENTATONIC = [0, 2, 4, 7, 9];
   let time = 0;
@@ -146,6 +157,11 @@
     return snapToPentatonic(220 * Math.pow(2, rel * 2.5));
   }
 
+  function addRipple(x, y) {
+    ripples.push({ x: x, y: y, age: 0 });
+    if (ripples.length > MAX_RIPPLES) ripples.shift();
+  }
+
   // on every tide pulse beat, softly re-ping each note in view and make its dot flash
   function onTideBeat() {
     if (!audioCtx) return;
@@ -153,7 +169,7 @@
       if (!noteOnScreen(note)) continue;
       playBlip(note.pitch, 0.05, 0.8);
       note.flash = 1;
-      ripples.push({ x: note.x, y: note.y, age: 0 });
+      addRipple(note.x, note.y);
     }
   }
 
@@ -171,13 +187,28 @@
     ctx.beginPath();
     ctx.arc(mx, my, haloR, 0, Math.PI * 2);
     ctx.fill();
-    // the disc itself keeps a pale floor brightness, plus a thin rim, so a new moon still reads against the dark sky
+    // the disc itself keeps a pale floor brightness, so a new moon still reads against the dark sky
     ctx.fillStyle = `rgba(251,251,232,${0.55 + 0.45 * p})`;
     ctx.beginPath();
     ctx.arc(mx, my, r, 0, Math.PI * 2);
     ctx.fill();
+    // phases: a dark disc, clipped to the moon, slides across it. Close to centre it hides almost
+    // all of the moon (thin crescent at new moon); pushed fully to the right it uncovers the whole disc (full moon)
+    const dark = r * (0.12 + 2.2 * p);
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(mx, my, r, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.fillStyle = '#0e2543';
+    ctx.beginPath();
+    ctx.arc(mx + dark, my, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    // a thin rim keeps the whole round moon outlined, so the unlit part still reads
     ctx.strokeStyle = `rgba(200,220,255,${0.4 + 0.2 * (1 - p)})`;
     ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(mx, my, r, 0, Math.PI * 2);
     ctx.stroke();
   }
 
@@ -246,7 +277,7 @@
     ctx.lineWidth = 2;
     ctx.stroke();
 
-    // ripples where notes were dropped, scooped or re-pinged
+    // ripples where notes were dropped, scooped, re-pinged, splashed or calmed
     for (let i = ripples.length - 1; i >= 0; i--) {
       const r = ripples[i];
       r.age += dt;
@@ -260,6 +291,7 @@
     }
 
     // notes drift along the current and ride the wave surface at their own depth.
+    // They ease down from the surface toward their target depth, so sky drops visibly sink.
     // They loop: a note that drifts off the right edge dissolves and reappears from the left.
     // Hz text is hidden by default: it only shows when the mouse is over a dot, or right after you drop a note
     ctx.font = '11px sans-serif';
@@ -267,7 +299,22 @@
     for (const note of notes) {
       note.x += NOTE_SPEED * dt;
       if (note.x > width + 12) note.x -= width + 24;
-      note.y = surfaceY(note.x, time) + note.depth;
+      note.depth += (note.targetDepth - note.depth) * Math.min(1, dt * SINK_RATE);
+      // keep the dot inside the canvas even if the wave is lower at its new x
+      note.y = Math.min(height - 8, surfaceY(note.x, time) + note.depth);
+      // while a sky drop is still sinking, it leaves a small splash ring every so often
+      if (note.targetDepth - note.depth > 3) {
+        note.splashTimer = (note.splashTimer || 0) - dt;
+        if (note.splashTimer <= 0) {
+          addRipple(note.x, note.y);
+          note.splashTimer = SPLASH_EVERY;
+        }
+      }
+      // a sky drop makes one bigger splash when it finally settles at its depth
+      if (!note.landed && note.targetDepth - note.depth < 0.5) {
+        note.landed = true;
+        addRipple(note.x, note.y);
+      }
       note.flash = Math.max(0, note.flash - dt * 2.5);
       note.labelTimer = Math.max(0, (note.labelTimer || 0) - dt);
       // fade out near the right edge, fade back in after the left edge
@@ -323,23 +370,33 @@
     if (hit >= 0) {
       const gone = notes.splice(hit, 1)[0];
       playBlip(gone.pitch * 0.5, 0.12, 0.4);
-      ripples.push({ x: gone.x, y: gone.y, age: 0 });
+      addRipple(gone.x, gone.y);
       info.textContent = `Scooped the ${Math.round(gone.pitch)} Hz note out of the sea. Click empty water to drop a new one.`;
       return;
     }
 
     const surf = surfaceY(x, time);
-    // always land inside the water: at least 6px under the surface, at most 8px above the bottom
-    const noteY = Math.min(height - 8, Math.max(surf + 6, y));
-    const depth = noteY - surf;
+    // a click above the surface (in the sky) plunges deeper the higher it is: plunge = min(room left above the bottom, 60% of the gap)
+    // a sky drop lands at surf + 6 + plunge; a click under the water lands at least 6px under the surface, at most 8px above the bottom
+    const plunge = y < surf ? Math.max(0, Math.min(height - 8 - surf, (surf - y) * 0.6)) : 0;
+    const noteY = y < surf
+      ? Math.min(height - 8, surf + 6 + plunge)
+      : Math.min(height - 8, Math.max(surf + 6, y));
+    const targetDepth = noteY - surf;
+    // the pitch comes from the final depth, so a deep note always sounds low
     const pitch = pitchForHeight(noteY);
-    playBlip(pitch);
+    // a sky drop starts higher and glides down into its pitch, like something falling through water
+    const glideFrom = plunge > 0 ? pitch * 1.4 : 0;
+    playBlip(pitch, 0.2, 0.5, glideFrom);
     notes.push({
       x: x,
-      depth: depth,
-      y: noteY,
+      depth: START_DEPTH,       // starts near the surface and eases down
+      targetDepth: targetDepth, // where it settles
+      y: surf + START_DEPTH,
       pitch: pitch,
       flash: 0,
+      splashTimer: 0,
+      landed: targetDepth - START_DEPTH < 1, // only sky drops that really sink get a landing splash
       labelTimer: JUST_DROPPED_TIME,
       color: `hsl(${Math.random() * 360},80%,65%)`
     });
@@ -349,9 +406,22 @@
       notes.shift();
       overflow = 'The oldest note sank out of sight. ';
     }
-    ripples.push({ x: x, y: surf, age: 0 });
-    const splash = y < surf ? 'Splash! Click lower for deeper, lower notes. ' : '';
+    addRipple(x, surf);
+    const splash = plunge > 0 ? 'Splash! Higher drops sink deeper into the water. ' : '';
     info.textContent = splash + overflow + `Note at ${Math.round(pitch)} Hz, snapped to the scale. Click a dot to scoop it out, or drop another one.`;
+  });
+
+  // 'Calm the sea' empties every note at once, with a few ripples spreading across the water
+  calmBtn.addEventListener('click', () => {
+    const count = notes.length;
+    notes.length = 0;
+    for (const fx of [0.2, 0.5, 0.8]) {
+      const cx = width * fx;
+      addRipple(cx, surfaceY(cx, time));
+    }
+    info.textContent = count > 0
+      ? `Calmed the sea: ${count} note${count === 1 ? '' : 's'} sank out of sight. Click the water to drop new ones.`
+      : 'The sea is already calm. Click the water to drop a note.';
   });
 
   startBtn.addEventListener('click', startAudio);
