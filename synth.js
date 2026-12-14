@@ -95,6 +95,7 @@
   const NOTE_SPEED = 60;   // pixels per second
   const MAX_NOTES = 40;
   const HOVER_RADIUS = 14; // how close the mouse must be to a dot to read its Hz
+  const SCOOP_RADIUS = 18; // how close a click must be to a dot to scoop that note out
   const JUST_DROPPED_TIME = 1.5; // seconds the newest note shows its Hz after you drop it
   // C major pentatonic, in semitones above the base note: notes snap here so drops sound like a tune
   const PENTATONIC = [0, 2, 4, 7, 9];
@@ -114,8 +115,14 @@
   // the wave height actually shown, eased toward the target so the sea swells instead of jumping
   let ampNow = 14;
 
+  // the wave rolls to the right (x - t), the same way the notes drift, so water and notes flow together
   function surfaceY(x, t) {
-    return height * 0.7 + Math.sin((x + t * 100) / WAVELENGTH) * ampNow;
+    return height * 0.7 + Math.sin((x - t * 100) / WAVELENGTH) * ampNow;
+  }
+
+  // a note is only audible and clickable while it is actually on screen (fading edges count as off)
+  function noteOnScreen(n) {
+    return n.x >= 0 && n.x <= width;
   }
 
   // snap a raw frequency to the nearest pentatonic step, keeping the octave
@@ -143,7 +150,7 @@
   function onTideBeat() {
     if (!audioCtx) return;
     for (const note of notes) {
-      if (note.x < 0 || note.x > width) continue;
+      if (!noteOnScreen(note)) continue;
       playBlip(note.pitch, 0.05, 0.8);
       note.flash = 1;
       ripples.push({ x: note.x, y: note.y, age: 0 });
@@ -154,20 +161,24 @@
     const mx = width * 0.8;
     const my = height * 0.2;
     const r = 26 + p * 10;
-    // a wide halo that gets brighter and reaches further out as the moon fills
+    // a wide halo that gets brighter and reaches further out as the moon fills; never fully invisible
     const haloR = r * (2.6 + p * 1.8);
     const glow = ctx.createRadialGradient(mx, my, r * 0.5, mx, my, haloR);
-    glow.addColorStop(0, `rgba(255,255,210,${0.3 + p * 0.6})`);
-    glow.addColorStop(0.45, `rgba(255,250,200,${p * 0.22})`);
+    glow.addColorStop(0, `rgba(255,255,210,${0.4 + p * 0.5})`);
+    glow.addColorStop(0.45, `rgba(255,250,200,${0.12 + p * 0.25})`);
     glow.addColorStop(1, 'rgba(255,255,210,0)');
     ctx.fillStyle = glow;
     ctx.beginPath();
     ctx.arc(mx, my, haloR, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = `rgba(251,251,232,${0.3 + 0.7 * p})`;
+    // the disc itself keeps a pale floor brightness, plus a thin rim, so a new moon still reads against the dark sky
+    ctx.fillStyle = `rgba(251,251,232,${0.55 + 0.45 * p})`;
     ctx.beginPath();
     ctx.arc(mx, my, r, 0, Math.PI * 2);
     ctx.fill();
+    ctx.strokeStyle = `rgba(200,220,255,${0.4 + 0.2 * (1 - p)})`;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
   }
 
   // a small dark pill with the Hz text on it, so the label reads clearly over the water
@@ -181,7 +192,8 @@
     ctx.globalAlpha = alpha;
     ctx.fillStyle = 'rgba(8,20,38,0.78)';
     ctx.beginPath();
-    ctx.roundRect ? ctx.roundRect(left, ly - 13, tw + 8, 17, 6) : ctx.rect(left, ly - 13, tw + 8, 17);
+    if (ctx.roundRect) ctx.roundRect(left, ly - 13, tw + 8, 17, 6);
+    else ctx.rect(left, ly - 13, tw + 8, 17);
     ctx.fill();
     ctx.textAlign = flipLeft ? 'right' : 'left';
     ctx.fillStyle = 'rgba(232,241,255,0.95)';
@@ -234,7 +246,7 @@
     ctx.lineWidth = 2;
     ctx.stroke();
 
-    // ripples where notes were dropped or re-pinged
+    // ripples where notes were dropped, scooped or re-pinged
     for (let i = ripples.length - 1; i >= 0; i--) {
       const r = ripples[i];
       r.age += dt;
@@ -279,6 +291,7 @@
       }
     }
     ctx.globalAlpha = 1;
+    ctx.textAlign = 'left';
 
     requestAnimationFrame(draw);
   }
@@ -298,6 +311,23 @@
     const rect = canvas.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
+
+    // clicking right on a dot scoops that note out of the sea instead of dropping a new one
+    let hit = -1, hitDist = SCOOP_RADIUS;
+    for (let i = 0; i < notes.length; i++) {
+      const n = notes[i];
+      if (!noteOnScreen(n)) continue;
+      const d = Math.hypot(n.x - x, n.y - y);
+      if (d < hitDist) { hitDist = d; hit = i; }
+    }
+    if (hit >= 0) {
+      const gone = notes.splice(hit, 1)[0];
+      playBlip(gone.pitch * 0.5, 0.12, 0.4);
+      ripples.push({ x: gone.x, y: gone.y, age: 0 });
+      info.textContent = `Scooped the ${Math.round(gone.pitch)} Hz note out of the sea. Click empty water to drop a new one.`;
+      return;
+    }
+
     const surf = surfaceY(x, time);
     // always land inside the water: at least 6px under the surface, at most 8px above the bottom
     const noteY = Math.min(height - 8, Math.max(surf + 6, y));
@@ -313,10 +343,15 @@
       labelTimer: JUST_DROPPED_TIME,
       color: `hsl(${Math.random() * 360},80%,65%)`
     });
-    if (notes.length > MAX_NOTES) notes.shift();
+    // when the sea is full, the oldest note quietly leaves so the new one always fits
+    let overflow = '';
+    if (notes.length > MAX_NOTES) {
+      notes.shift();
+      overflow = 'The oldest note sank out of sight. ';
+    }
     ripples.push({ x: x, y: surf, age: 0 });
     const splash = y < surf ? 'Splash! Click lower for deeper, lower notes. ' : '';
-    info.textContent = splash + `Note at ${Math.round(pitch)} Hz, snapped to the scale. Hover a dot to read its pitch. Drop another one.`;
+    info.textContent = splash + overflow + `Note at ${Math.round(pitch)} Hz, snapped to the scale. Click a dot to scoop it out, or drop another one.`;
   });
 
   startBtn.addEventListener('click', startAudio);
