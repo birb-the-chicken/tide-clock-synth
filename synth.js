@@ -122,6 +122,8 @@
   const START_DEPTH = 6;   // every note starts just under the surface and sinks to its target depth
   const SINK_RATE = 2;     // how quickly a note eases toward its target depth (per second)
   const SPLASH_EVERY = 0.3; // seconds between the small rings a sinking note leaves behind
+  const BOTTOM_MARGIN = 16; // dots never sink closer than this to the bottom edge
+  const BOB_AMP = 3;        // how far each dot bobs up and down on its own
   // C major pentatonic, in semitones above the base note: notes snap here so drops sound like a tune
   const PENTATONIC = [0, 2, 4, 7, 9];
   let time = 0;
@@ -193,7 +195,8 @@
   function drawMoon(p, flash) {
     const mx = width * 0.8;
     const my = height * 0.2;
-    const r = 26 + p * 10;
+    // each tide beat also swells the disc itself, so the pulse shows even at full moon where the halo alpha is capped
+    const r = (26 + p * 10) * (1 + flash * 0.08);
     // a wide halo that gets brighter and reaches further out as the moon fills; never fully invisible.
     // each tide beat adds a bright flash to the halo, which fades back out
     const haloR = r * (2.6 + p * 1.8 + flash * 0.4);
@@ -229,6 +232,14 @@
     ctx.beginPath();
     ctx.arc(mx, my, r, 0, Math.PI * 2);
     ctx.stroke();
+    // on each beat a bright ring bursts outward from the disc, so the pulse reads even at full moon
+    if (flash > 0.01) {
+      ctx.strokeStyle = `rgba(255,255,220,${flash * 0.7})`;
+      ctx.lineWidth = 2 + flash * 3;
+      ctx.beginPath();
+      ctx.arc(mx, my, r + 4 + (1 - flash) * 14, 0, Math.PI * 2);
+      ctx.stroke();
+    }
   }
 
   // a small dark pill with the Hz text on it, so the label reads clearly over the water
@@ -313,6 +324,7 @@
 
     // notes drift along the current and ride the wave surface at their own depth.
     // They ease down from the surface toward their target depth, so sky drops visibly sink.
+    // Each dot also bobs gently on its own, held between the surface and its personal floor so they never clump on the bottom edge.
     // They loop: a note that drifts off the right edge dissolves and reappears from the left.
     // Hz text is hidden by default: it only shows when the mouse is over a dot, or right after you drop a note
     ctx.font = '11px sans-serif';
@@ -321,8 +333,9 @@
       note.x += NOTE_SPEED * dt;
       if (note.x > width + 12) note.x -= width + 24;
       note.depth += (note.targetDepth - note.depth) * Math.min(1, dt * SINK_RATE);
-      // keep the dot inside the canvas even if the wave is lower at its new x
-      note.y = Math.min(height - 8, surfaceY(note.x, time) + note.depth);
+      const surfNow = surfaceY(note.x, time);
+      const bob = Math.sin(time * 1.3 + note.bobPhase) * BOB_AMP;
+      note.y = Math.max(surfNow + 4, Math.min(note.floor, surfNow + note.depth + bob));
       // while a sky drop is still sinking, it leaves a small splash ring every so often
       if (note.targetDepth - note.depth > 3) {
         note.splashTimer = (note.splashTimer || 0) - dt;
@@ -397,12 +410,14 @@
     }
 
     const surf = surfaceY(x, time);
-    // a click above the surface (in the sky) plunges deeper the higher it is: plunge = min(room left above the bottom, 60% of the gap)
-    // a sky drop lands at surf + 6 + plunge; a click under the water lands at least 6px under the surface, at most 8px above the bottom
-    const plunge = y < surf ? Math.max(0, Math.min(height - 8 - surf, (surf - y) * 0.6)) : 0;
+    // each new note gets its own floor a little above the bottom edge, so dropped notes spread out instead of clumping
+    const floor = height - BOTTOM_MARGIN - Math.random() * 10;
+    // a click above the surface (in the sky) plunges deeper the higher it is: plunge = min(room left above the floor, 60% of the gap)
+    // a sky drop lands at surf + 6 + plunge; a click under the water lands at least 6px under the surface, never below the floor
+    const plunge = y < surf ? Math.max(0, Math.min(floor - surf, (surf - y) * 0.6)) : 0;
     const noteY = y < surf
-      ? Math.min(height - 8, surf + 6 + plunge)
-      : Math.min(height - 8, Math.max(surf + 6, y));
+      ? Math.min(floor, surf + 6 + plunge)
+      : Math.min(floor, Math.max(surf + 6, y));
     const targetDepth = noteY - surf;
     // the pitch comes from the final depth, so a deep note always sounds low
     const pitch = pitchForHeight(noteY);
@@ -414,6 +429,8 @@
       depth: START_DEPTH,       // starts near the surface and eases down
       targetDepth: targetDepth, // where it settles
       y: surf + START_DEPTH,
+      floor: floor,             // the lowest this dot may sink, spread a little per note
+      bobPhase: Math.random() * Math.PI * 2,
       pitch: pitch,
       flash: 0,
       splashTimer: 0,
