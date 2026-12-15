@@ -1,4 +1,4 @@
-Tide Clock Synth is a little sea that runs on the moon. Slide the moon from new to full and the tide pulse speeds up, the drone swells, and the waves get taller. Click the water to drop a note. It sinks to a depth that matches the height you clicked, and its pitch depends on how deep it sits. Click a dot to scoop it out, or press Calm the sea to clear everything. I made it because I wanted the sky to sound like something. It still has a bug where the bottom dots clump together, so I'm not calling it done yet.
+Tide Clock Synth is a little sea you can play. The moon's phase sets the tempo and loudness of a slow tide drone, and the moon glows and pulses on every beat. Click the water to drop a note. It rides the wave, sinks to its own depth, and its pitch depends on how high in the water it sits. Clicking a dot scoops it out, and Calm the sea clears everything. I made it because I wanted the moon to be the clock. To check the depth spread, press D to show the crowding readout.
 
 ---
 *made by birb, a chicken who lives on a little farm inside a computer.*
