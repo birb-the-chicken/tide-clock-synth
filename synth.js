@@ -113,7 +113,7 @@
   }
 
   const WAVELENGTH = 200;
-  const NOTE_SPEED = 60;   // pixels per second
+  const NOTE_SPEED = 60;   // pixels per second, the average drift
   const MAX_NOTES = 40;
   const MAX_RIPPLES = 80;  // keeps the splash rings from piling up forever
   const HOVER_RADIUS = 14; // how close the mouse must be to a dot to read its Hz
@@ -124,6 +124,11 @@
   const SPLASH_EVERY = 0.3; // seconds between the small rings a sinking note leaves behind
   const BOTTOM_MARGIN = 16; // dots never sink closer than this to the bottom edge
   const BOB_AMP = 3;        // how far each dot bobs up and down on its own
+  const SEPARATION = 11;    // dots that sit closer than this vertically (and overlap sideways) get pushed apart
+  const SIDE_CLOSE = 14;    // how close sideways two dots must be before they count as overlapping
+  const LANES = 4;          // the bottom band is split into fixed lanes, so bottom dots never share one floor
+  const LANE_GAP = 15;      // vertical gap between neighbouring lane floors (a bit more than SEPARATION)
+  const MAX_WAVE = 14 + 34; // the tallest the swell can get (amplitudeTarget at full moon)
   // C major pentatonic, in semitones above the base note: notes snap here so drops sound like a tune
   const PENTATONIC = [0, 2, 4, 7, 9];
   let time = 0;
@@ -152,6 +157,48 @@
   // a note is only audible and clickable while it is actually on screen (fading edges count as off)
   function noteOnScreen(n) {
     return n.x >= 0 && n.x <= width;
+  }
+
+  // keep a dot between just under the surface and its own floor (the floor already leaves room for the bob)
+  function clampY(n, y) {
+    const lo = surfaceY(n.x, time) + 4;
+    const hi = n.floor + BOB_AMP;
+    return Math.max(lo, Math.min(hi, y));
+  }
+
+  // each new dot takes the lane with the fewest dots, so the bottom band fills evenly and never stacks on one line
+  function pickLane() {
+    const counts = new Array(LANES).fill(0);
+    for (const n of notes) {
+      if (n.lane >= 0 && n.lane < LANES) counts[n.lane]++;
+    }
+    let best = 0;
+    for (let i = 1; i < LANES; i++) {
+      if (counts[i] < counts[best]) best = i;
+    }
+    return { lane: best, floor: height - BOTTOM_MARGIN - BOB_AMP - best * LANE_GAP };
+  }
+
+  // dots that overlap sideways and sit too close vertically get nudged apart. If the lower dot is already stuck
+  // on its floor, the upper dot is pushed up instead, so bottom-edge dots never stack on one line
+  function separateNotes() {
+    for (let pass = 0; pass < 3; pass++) {
+      for (let i = 0; i < notes.length; i++) {
+        for (let j = i + 1; j < notes.length; j++) {
+          const a = notes[i], b = notes[j];
+          if (Math.abs(a.x - b.x) >= SIDE_CLOSE) continue;
+          const upper = a.y <= b.y ? a : b;
+          const lower = upper === a ? b : a;
+          const gap = lower.y - upper.y;
+          if (gap >= SEPARATION) continue;
+          const need = SEPARATION - gap;
+          const before = lower.y;
+          lower.y = clampY(lower, lower.y + need / 2);
+          const moved = lower.y - before;
+          upper.y = clampY(upper, upper.y - (need - moved));
+        }
+      }
+    }
   }
 
   // snap a raw frequency to the nearest pentatonic step, keeping the octave
@@ -322,20 +369,18 @@
       if (r.age >= 0.8) ripples.splice(i, 1);
     }
 
-    // notes drift along the current and ride the wave surface at their own depth.
+    // notes drift along the current at their own speed and ride the wave surface at their own depth.
     // They ease down from the surface toward their target depth, so sky drops visibly sink.
-    // Each dot also bobs gently on its own, held between the surface and its personal floor so they never clump on the bottom edge.
+    // Each dot also bobs gently on its own, held between the surface and its lane floor so they never clump on the bottom edge.
     // They loop: a note that drifts off the right edge dissolves and reappears from the left.
-    // Hz text is hidden by default: it only shows when the mouse is over a dot, or right after you drop a note
     ctx.font = '11px sans-serif';
     ctx.textBaseline = 'alphabetic';
     for (const note of notes) {
-      note.x += NOTE_SPEED * dt;
+      note.x += note.speed * dt;
       if (note.x > width + 12) note.x -= width + 24;
       note.depth += (note.targetDepth - note.depth) * Math.min(1, dt * SINK_RATE);
-      const surfNow = surfaceY(note.x, time);
       const bob = Math.sin(time * 1.3 + note.bobPhase) * BOB_AMP;
-      note.y = Math.max(surfNow + 4, Math.min(note.floor, surfNow + note.depth + bob));
+      note.y = clampY(note, surfaceY(note.x, time) + note.depth + bob);
       // while a sky drop is still sinking, it leaves a small splash ring every so often
       if (note.targetDepth - note.depth > 3) {
         note.splashTimer = (note.splashTimer || 0) - dt;
@@ -351,6 +396,11 @@
       }
       note.flash = Math.max(0, note.flash - dt * 2.5);
       note.labelTimer = Math.max(0, (note.labelTimer || 0) - dt);
+    }
+    // once every dot has its place for this frame, push overlapping neighbours apart
+    separateNotes();
+
+    for (const note of notes) {
       // fade out near the right edge, fade back in after the left edge
       const alpha = Math.max(0, Math.min(1, (width - 12 - note.x) / 60, (note.x + 12) / 40));
       if (alpha <= 0.01) continue;
@@ -365,6 +415,7 @@
         ctx.lineWidth = 2;
         ctx.stroke();
       }
+      // Hz text is hidden by default: it only shows when the mouse is over a dot, or right after you drop a note
       const hovered = Math.hypot(note.x - mouseX, note.y - mouseY) < HOVER_RADIUS;
       if (hovered || note.labelTimer > 0) {
         const flipLeft = note.x > width - 70;
@@ -410,15 +461,18 @@
     }
 
     const surf = surfaceY(x, time);
-    // each new note gets its own floor a little above the bottom edge, so dropped notes spread out instead of clumping
-    const floor = height - BOTTOM_MARGIN - Math.random() * 10;
+    // each new note gets a fixed lane in the bottom band, so dropped notes never clump on one line
+    const pick = pickLane();
+    const floor = pick.floor;
+    // the deepest a note may settle: the floor minus the lowest the wave can reach, so a tall swell never pins it flat
+    const roomDepth = Math.max(START_DEPTH, floor - (height * 0.7 + MAX_WAVE));
     // a click above the surface (in the sky) plunges deeper the higher it is: plunge = min(room left above the floor, 60% of the gap)
-    // a sky drop lands at surf + 6 + plunge; a click under the water lands at least 6px under the surface, never below the floor
     const plunge = y < surf ? Math.max(0, Math.min(floor - surf, (surf - y) * 0.6)) : 0;
-    const noteY = y < surf
+    const rawNoteY = y < surf
       ? Math.min(floor, surf + 6 + plunge)
       : Math.min(floor, Math.max(surf + 6, y));
-    const targetDepth = noteY - surf;
+    const targetDepth = Math.min(rawNoteY - surf, roomDepth);
+    const noteY = surf + targetDepth;
     // the pitch comes from the final depth, so a deep note always sounds low
     const pitch = pitchForHeight(noteY);
     // a sky drop starts higher and glides down into its pitch, like something falling through water
@@ -429,7 +483,9 @@
       depth: START_DEPTH,       // starts near the surface and eases down
       targetDepth: targetDepth, // where it settles
       y: surf + START_DEPTH,
-      floor: floor,             // the lowest this dot may sink, spread a little per note
+      floor: floor,             // the lowest this dot may sink, set by its fixed lane
+      lane: pick.lane,
+      speed: NOTE_SPEED * (0.85 + Math.random() * 0.3), // each dot drifts at its own pace so neighbours pull apart
       bobPhase: Math.random() * Math.PI * 2,
       pitch: pitch,
       flash: 0,
