@@ -126,8 +126,10 @@
   const BOB_AMP = 3;        // how far each dot bobs up and down on its own
   const SEPARATION = 11;    // dots closer than this vertically, and also close sideways, get pushed apart sideways
   const SIDE_CLOSE = 14;    // how close sideways two dots must be before they count as overlapping
+  const MIN_GAP = 12;       // hard floor: two dots on the same lane are never closer sideways than this after a nudge
   const NUDGE_SPEED = 40;   // pixels per second that two overlapping dots slide apart sideways
   const EDGE_KEEP = 4;      // a dot pushed left stops at this distance from the left edge, so it never vanishes off screen
+  const SEPARATE_PASSES = 2; // two passes per frame so a chain of three close dots fully untangles
   const MAX_WAVE = 14 + 34; // the tallest the swell can get (amplitudeTarget at full moon)
   // C major pentatonic, in semitones above the base note: notes snap here so drops sound like a tune
   const PENTATONIC = [0, 2, 4, 7, 9];
@@ -141,6 +143,9 @@
   const ripples = [];
   // where the mouse is over the canvas; far away when it is not
   let mouseX = -999, mouseY = -999;
+  // how many pairs of dots were close enough to need a nudge this frame (shown with the D key as a visible check)
+  let crowded = 0;
+  let showDebug = false;
 
   // the wave height the water is aiming for: calm at new moon, tall swells at full moon
   function amplitudeTarget() {
@@ -192,23 +197,34 @@
   // when two dots sit right on top of each other and fades to nothing as they reach SIDE_CLOSE apart.
   // The push is shared between both dots. A dot near the left edge can only move as far as EDGE_KEEP allows,
   // and whatever it cannot move is handed to the other dot, so the pair always spreads out.
+  // If the dot on the left is the faster one, it is catching up from behind, so the two swap speeds
+  // and the pair drifts apart on its own instead of staying stuck together.
+  // Last, a hard MIN_GAP guarantees that two dots on the same lane never sit on top of each other.
+  // The whole pass runs SEPARATE_PASSES times per frame, with the first pass doing the counting for the D readout.
   function separateNotes(dt) {
-    const maxPush = NUDGE_SPEED * dt;
-    for (let i = 0; i < notes.length; i++) {
-      for (let j = i + 1; j < notes.length; j++) {
-        const a = notes[i], b = notes[j];
-        if (Math.abs(a.y - b.y) >= SEPARATION) continue;
-        const dx = a.x - b.x;
-        const gap = Math.abs(dx);
-        if (gap >= SIDE_CLOSE) continue;
-        const left = dx <= 0 ? a : b;
-        const right = left === a ? b : a;
-        const push = maxPush * (1 - gap / SIDE_CLOSE);
-        // the left dot takes half the push if it has room to the edge, otherwise as much as it can
-        const room = Math.max(0, left.x - EDGE_KEEP);
-        const leftMove = Math.min(push / 2, room);
-        left.x -= leftMove;
-        right.x += push - leftMove;
+    crowded = 0;
+    for (let pass = 0; pass < SEPARATE_PASSES; pass++) {
+      const maxPush = NUDGE_SPEED * dt / SEPARATE_PASSES;
+      for (let i = 0; i < notes.length; i++) {
+        for (let j = i + 1; j < notes.length; j++) {
+          const a = notes[i], b = notes[j];
+          if (Math.abs(a.y - b.y) >= SEPARATION) continue;
+          const dx = a.x - b.x;
+          const gap = Math.abs(dx);
+          if (gap >= SIDE_CLOSE) continue;
+          if (pass === 0) crowded++;
+          const left = dx <= 0 ? a : b;
+          const right = left === a ? b : a;
+          if (left.speed > right.speed) [left.speed, right.speed] = [right.speed, left.speed];
+          const push = maxPush * (1 - gap / SIDE_CLOSE);
+          // the left dot takes half the push if it has room to the edge, otherwise as much as it can
+          const room = Math.max(0, left.x - EDGE_KEEP);
+          const leftMove = Math.min(push / 2, room);
+          left.x -= leftMove;
+          right.x += push - leftMove;
+          // hard floor: the right dot is never closer than MIN_GAP to the left one on the same lane
+          if (right.x - left.x < MIN_GAP) right.x = left.x + MIN_GAP;
+        }
       }
     }
   }
@@ -416,6 +432,16 @@
     ctx.globalAlpha = 1;
     ctx.textAlign = 'left';
 
+    // press D to see how many dot pairs are crowded this frame, so the clumping can be checked on screen
+    if (showDebug) {
+      const dbg = 'close pairs: ' + crowded + '  dots: ' + notes.length;
+      ctx.font = '12px monospace';
+      ctx.textAlign = 'right';
+      ctx.fillStyle = crowded > 0 ? '#ffb3b3' : '#b3ffc8';
+      ctx.fillText(dbg, width - 8, height - 8);
+      ctx.textAlign = 'left';
+    }
+
     requestAnimationFrame(draw);
   }
 
@@ -504,6 +530,11 @@
     info.textContent = count > 0
       ? `Calmed: ${count} note${count === 1 ? '' : 's'} sank out of sight.`
       : 'Already calm. Click the water to drop a note.';
+  });
+
+  // D toggles the crowding readout in the corner of the sea
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'd' || e.key === 'D') showDebug = !showDebug;
   });
 
   startBtn.addEventListener('click', startAudio);
