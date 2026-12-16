@@ -36,7 +36,8 @@ function updateLabel(){
   phaseLabel.textContent=p<0.03?'new moon':(p>0.97?'full moon':lit+'% lit');
 }
 
-let audioCtx=null,droneOsc=null,droneGain=null,pulseOsc=null,pulseDepth=null;
+let audioCtx=null,droneOsc=null,droneGain=null;
+let baseLevel=0;
 
 function beatsPerMinute(){return 6+phase()*30;}
 
@@ -58,27 +59,22 @@ function startAudio(){
   droneOsc.connect(droneGain);
   droneGain.connect(audioCtx.destination);
   droneOsc.start();
-  // slow tide pulse: an LFO wobbling the drone loudness
-  pulseOsc=audioCtx.createOscillator();
-  pulseDepth=audioCtx.createGain();
-  pulseOsc.type='sine';
-  pulseOsc.connect(pulseDepth);
-  pulseDepth.connect(droneGain.gain);
-  pulseOsc.start();
   updateAudio();
   startBtn.textContent='The sea is on';
 }
 
+// the drone follows the moon slider; the beat swell in onTideBeat is the only other thing that moves its gain
 function updateAudio(){
   updateTempo();
   if(!audioCtx)return;
   const p=phase();
   const t=audioCtx.currentTime;
-  const level=0.02+p*0.18;
+  const g=droneGain.gain;
+  baseLevel=0.02+p*0.18;
   droneOsc.frequency.setTargetAtTime(55+p*10,t,0.2);
-  droneGain.gain.setTargetAtTime(level,t,0.2);
-  pulseOsc.frequency.setTargetAtTime(beatsPerMinute()/60,t,0.2);
-  pulseDepth.gain.setTargetAtTime(level*0.5,t,0.2);
+  g.cancelScheduledValues(t);
+  g.setValueAtTime(g.value,t);
+  g.setTargetAtTime(baseLevel,t,0.2);
 }
 
 // glideFrom (optional): start higher and slide down to the pitch, like a drop falling through water
@@ -121,10 +117,15 @@ const NUDGE_SPEED=40;
 const EDGE_KEEP=4;
 const SEPARATE_PASSES=2;
 const MAX_WAVE=14+34;
-const SAME_DEPTH=4;      // two dots whose target depths differ by less than this count as the same depth
+const SAME_DEPTH=4;
 const SEA_LEVEL=0.55;
 const PENTATONIC=[0,2,4,7,9];
 const TRAIL_LEN=12;
+const BOTTOM_KEEP=8;
+// bottom-edge lanes: each new note takes the floor row that is emptiest, counting dots close to it sideways too
+const LANES=4;
+const LANE_GAP=14;
+const LANE_SPREAD=40;
 let time=0;
 let lastFrame=null;
 let beatClock=0;
@@ -146,10 +147,10 @@ function surfaceY(x,t){
 
 function noteOnScreen(n){return n.x>=0&&n.x<=width;}
 
-// keep a dot between just under the surface and its floor
+// keep a dot between just under the surface and its lane floor; the bob is added after this, so it moves freely
 function clampY(n,y){
   const lo=surfaceY(n.x,time)+4;
-  const hi=n.floor+BOB_AMP;
+  const hi=n.floor;
   return Math.max(lo,Math.min(hi,y));
 }
 
@@ -163,14 +164,6 @@ function snapToPentatonic(hz){
     if(d<bestDist){bestDist=d;best=s;}
   }
   return 220*Math.pow(2,(octave*12+best)/12);
-}
-
-// higher in the water = higher pitch (220 Hz at the bottom, up to about 1250 Hz near the top)
-function pitchForHeight(y){
-  const top=height*SEA_LEVEL-ampNow;
-  const span=Math.max(1,height-top);
-  const rel=Math.min(1,Math.max(0,1-(y-top)/span));
-  return snapToPentatonic(220*Math.pow(2,rel*2.5));
 }
 
 // close, overlapping dots slide apart sideways only (draw() resets y each frame, so x is the axis that sticks)
@@ -209,15 +202,37 @@ function countSameDepth(){
   return n;
 }
 
+// picks the bottom lane for a drop at x: a lane costs 1 per note in it, plus 3 more for each note in it near x
+function pickLane(x){
+  let best=0,bestScore=Infinity;
+  for(let l=0;l<LANES;l++){
+    let score=0;
+    for(const n of notes){
+      if(n.lane!==l)continue;
+      score+=1;
+      if(Math.abs(n.x-x)<LANE_SPREAD)score+=3;
+    }
+    if(score<bestScore){bestScore=score;best=l;}
+  }
+  return best;
+}
+
 function addRipple(x,y){
   ripples.push({x:x,y:y,age:0});
   if(ripples.length>MAX_RIPPLES)ripples.shift();
 }
 
-// on every tide beat the moon flashes and each note in view is softly re-pinged
+// on every tide beat the moon flashes, the drone swells and each note in view is softly re-pinged
+// flash and swell share this one clock, so you see and hear the same beat
 function onTideBeat(){
   moonFlash=1;
   if(!audioCtx)return;
+  const t=audioCtx.currentTime;
+  const g=droneGain.gain;
+  g.cancelScheduledValues(t);
+  g.setValueAtTime(g.value,t);
+  g.setTargetAtTime(baseLevel*1.5,t,0.08);
+  g.setTargetAtTime(baseLevel*0.5,t+0.35,0.6);
   for(const note of notes){
     if(!noteOnScreen(note))continue;
     playBlip(note.pitch,0.05,0.8);
@@ -351,8 +366,13 @@ function draw(now){
     note.x+=note.speed*dt;
     if(note.x>width+12){note.x-=width+24;note.trail=[];}
     note.depth+=(note.targetDepth-note.depth)*Math.min(1,dt*SINK_RATE);
-    const bob=Math.sin(time*1.3+note.bobPhase)*BOB_AMP;
-    note.y=clampY(note,surfaceY(note.x,time)+note.depth+bob);
+    // settle inside the surface-and-floor range first, then add the bob
+    const base=clampY(note,surfaceY(note.x,time)+note.depth);
+    const rawBob=Math.sin(time*1.3+note.bobPhase)*BOB_AMP;
+    // a dot resting on its lane floor may only bob up, so it never dips into the lane below and stacks there
+    const atFloor=base>=note.floor-0.5;
+    const bob=atFloor?-Math.abs(rawBob):rawBob;
+    note.y=Math.min(height-BOTTOM_KEEP,Math.max(surfaceY(note.x,time)+4,base+bob));
     // leave a short glowing trail of where the note has been
     note.trailT=(note.trailT||0)-dt;
     if(note.trailT<=0){
@@ -464,15 +484,19 @@ canvas.addEventListener('click',(e)=>{
   // scale the depth into the usable range instead of clamping, so different heights get different depths
   const rel=Math.min(1,Math.max(0,(rawNoteY-surf)/span));
   const targetDepth=START_DEPTH+rel*(roomDepth-START_DEPTH);
-  const pitch=pitchForHeight(rawNoteY);
+  // pitch and depth both come from rel, so a click's pitch always matches the depth it settles at
+  const pitch=snapToPentatonic(220*Math.pow(2,(1-rel)*2.5));
   const glideFrom=plunge>0?pitch*1.4:0;
   playBlip(pitch,0.2,0.5,glideFrom);
+  // each note takes the emptiest bottom lane near its drop point, so dots that sink to the floor sit apart
+  const lane=pickLane(x);
   notes.push({
     x:x,
     depth:START_DEPTH,
     targetDepth:targetDepth,
     y:surf+START_DEPTH,
-    floor:floor,
+    lane:lane,
+    floor:floor-lane*LANE_GAP,
     speed:NOTE_SPEED*(0.85+Math.random()*0.3),
     bobPhase:Math.random()*Math.PI*2,
     pitch:pitch,
