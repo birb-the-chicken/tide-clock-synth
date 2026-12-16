@@ -88,8 +88,9 @@ function updateAudio(){
 }
 
 // glideFrom (optional): start higher and slide down to the pitch, like a drop falling through water
+// blips only play while the sea is on AND the audio clock is actually running, so nothing queues up during a pause
 function playBlip(pitch,vol=0.2,decay=0.5,glideFrom=0){
-  if(!audioCtx||!audioOn)return;
+  if(!audioCtx||!audioOn||audioCtx.state!=='running')return;
   const t=audioCtx.currentTime;
   const osc=audioCtx.createOscillator();
   const gain=audioCtx.createGain();
@@ -127,11 +128,11 @@ const NUDGE_SPEED=70;
 const EDGE_KEEP=4;
 const SEPARATE_PASSES=3;
 const MAX_WAVE=14+34;
-const SAME_DEPTH=4;
 const SEA_LEVEL=0.55;
 const PENTATONIC=[0,2,4,7,9];
 const TRAIL_LEN=12;
 const BOTTOM_KEEP=8;
+const ROW_SPREAD=8;
 let time=0;
 let lastFrame=null;
 let beatClock=0;
@@ -139,9 +140,6 @@ let moonFlash=0;
 const notes=[];
 const ripples=[];
 let mouseX=-999,mouseY=-999;
-let crowded=0;
-let sameDepth=0;
-let showDebug=false;
 
 function amplitudeTarget(){return 14+phase()*34;}
 let ampNow=14;
@@ -176,7 +174,6 @@ function snapToPentatonic(hz){
 // bottom-edge dots share one floor and bob in a narrow band, so they get a wider reach: they start pushing apart sooner and harder
 // a few passes per frame spread a stack within about a second
 function separateNotes(dt){
-  crowded=0;
   const bottomLine=height-BOTTOM_KEEP-SEPARATION*2;
   for(let pass=0;pass<SEPARATE_PASSES;pass++){
     const maxPush=NUDGE_SPEED*dt/SEPARATE_PASSES;
@@ -190,7 +187,6 @@ function separateNotes(dt){
         const dx=a.x-b.x;
         const gap=Math.abs(dx);
         if(gap>=reachX)continue;
-        if(pass===0)crowded++;
         const left=dx<=0?a:b;
         const right=left===a?b:a;
         if(left.speed>right.speed)[left.speed,right.speed]=[right.speed,left.speed];
@@ -205,13 +201,16 @@ function separateNotes(dt){
   }
 }
 
-// counts pairs of dots that were given (nearly) the same depth, shown by the D readout
-function countSameDepth(){
-  let n=0;
-  for(let i=0;i<notes.length;i++)
-    for(let j=i+1;j<notes.length;j++)
-      if(Math.abs(notes[i].targetDepth-notes[j].targetDepth)<SAME_DEPTH)n++;
-  return n;
+// the bottom row is a single line: sort its dots by x and ease each one right until it is at least MIN_GAP from the dot before it
+// this is one sweep, not per-note lanes, so a stack of five still fans out in a second or so
+function spreadBottomRow(dt){
+  const bottomLine=height-BOTTOM_KEEP-SEPARATION*2;
+  const row=notes.filter(n=>n.y>bottomLine&&noteOnScreen(n)).sort((a,b)=>a.x-b.x);
+  const k=Math.min(1,dt*ROW_SPREAD);
+  for(let i=1;i<row.length;i++){
+    const want=Math.max(row[i].x,row[i-1].x+MIN_GAP);
+    row[i].x+=(want-row[i].x)*k;
+  }
 }
 
 function addRipple(x,y){
@@ -223,7 +222,7 @@ function addRipple(x,y){
 // flash and swell share this one clock, so you see and hear the same beat
 function onTideBeat(){
   moonFlash=1;
-  const sounding=!!(audioCtx&&audioOn);
+  const sounding=!!(audioCtx&&audioOn&&audioCtx.state==='running');
   if(sounding){
     const t=audioCtx.currentTime;
     const g=droneGain.gain;
@@ -367,8 +366,10 @@ function draw(now){
     note.depth+=(note.targetDepth-note.depth)*Math.min(1,dt*SINK_RATE);
     // settle inside the surface-and-floor range first, then add the bob
     const base=clampY(note,surfaceY(note.x,time)+note.depth);
-    // the bob moves freely both ways; the final clamp keeps the dot inside the surface and the canvas
-    const bob=Math.sin(time*1.3+note.bobPhase)*BOB_AMP;
+    // dots near the shared floor bob less, so the bottom row settles into a calm line and spreads sideways instead of jittering into each other
+    const nearFloor=Math.min(1,Math.max(0.3,(note.floor-base)/12));
+    const bob=Math.sin(time*1.3+note.bobPhase)*BOB_AMP*nearFloor;
+    // the final clamp keeps the dot inside the surface and the canvas
     note.y=Math.min(height-BOTTOM_KEEP,Math.max(surfaceY(note.x,time)+4,base+bob));
     // leave a short glowing trail of where the note has been
     note.trailT=(note.trailT||0)-dt;
@@ -392,7 +393,7 @@ function draw(now){
     note.labelTimer=Math.max(0,(note.labelTimer||0)-dt);
   }
   separateNotes(dt);
-  if(showDebug)sameDepth=countSameDepth();
+  spreadBottomRow(dt);
 
   for(const note of notes){
     const alpha=Math.max(0,Math.min(1,(width-12-note.x)/60,(note.x+12)/40));
@@ -423,27 +424,6 @@ function draw(now){
   ctx.globalAlpha=1;
   ctx.textAlign='left';
 
-  // press D to show the crowding readout as a small tidy pill: close pairs, same-depth pairs, dot count and live tide speed
-  if(showDebug){
-    const bpm=Math.round(beatsPerMinute());
-    const dbg='close pairs '+crowded+' | same depth '+sameDepth+' | dots '+notes.length+' | '+bpm+' bpm';
-    ctx.font='12px sans-serif';
-    const tw=ctx.measureText(dbg).width;
-    const bx=width-tw-24;
-    const by=height-32;
-    ctx.globalAlpha=1;
-    ctx.fillStyle='rgba(8,20,38,0.82)';
-    ctx.beginPath();
-    if(ctx.roundRect)ctx.roundRect(bx,by,tw+16,22,8);
-    else ctx.rect(bx,by,tw+16,22);
-    ctx.fill();
-    ctx.fillStyle=(crowded>0||sameDepth>0)?'#ffb3b3':'#b3ffc8';
-    ctx.textAlign='left';
-    ctx.textBaseline='middle';
-    ctx.fillText(dbg,bx+8,by+11);
-    ctx.textBaseline='alphabetic';
-  }
-
   requestAnimationFrame(draw);
 }
 
@@ -458,7 +438,8 @@ canvas.addEventListener('mouseleave',()=>{
 });
 
 canvas.addEventListener('click',(e)=>{
-  if(!audioOn)setSea(true);
+  // only the very first click starts the audio; after a pause, clicks drop silent notes until Resume
+  if(!audioCtx)setSea(true);
   const rect=canvas.getBoundingClientRect();
   const x=e.clientX-rect.left;
   const y=e.clientY-rect.top;
@@ -519,7 +500,9 @@ canvas.addEventListener('click',(e)=>{
   }
   addRipple(x,surf);
   const splash=plunge>0?'Splash! ':'';
-  info.textContent=splash+`${Math.round(pitch)} Hz note. `+overflow+'Click a dot to scoop it.';
+  // while paused the note is dropped silently, so say so instead of implying it sounds
+  const quiet=audioOn?'':'Paused, silent until Start. ';
+  info.textContent=splash+`${Math.round(pitch)} Hz note. `+quiet+overflow+'Click a dot to scoop it.';
 });
 
 calmBtn.addEventListener('click',()=>{
@@ -532,10 +515,6 @@ calmBtn.addEventListener('click',()=>{
   info.textContent=count>0
     ?`Calmed: ${count} note${count===1?'':'s'} sank out of sight.`
     :'Already calm. Click the water to drop a note.';
-});
-
-document.addEventListener('keydown',(e)=>{
-  if(e.key==='d'||e.key==='D')showDebug=!showDebug;
 });
 
 startBtn.addEventListener('click',()=>setSea(!audioOn));
