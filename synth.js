@@ -38,6 +38,7 @@ function updateLabel(){
 
 let audioCtx=null,droneOsc=null,droneGain=null;
 let baseLevel=0;
+let audioOn=false;
 
 function beatsPerMinute(){return 6+phase()*30;}
 
@@ -45,11 +46,8 @@ function updateTempo(){
   tempoLabel.textContent='Tide pulse: '+Math.round(beatsPerMinute())+' beats a minute, loudness '+Math.round(phase()*100)+'%';
 }
 
-function startAudio(){
-  if(audioCtx){
-    if(audioCtx.state==='suspended')audioCtx.resume();
-    return;
-  }
+// builds the audio graph once; after that the sea is only suspended and resumed
+function buildAudio(){
   audioCtx=new (window.AudioContext||window.webkitAudioContext)();
   droneOsc=audioCtx.createOscillator();
   droneGain=audioCtx.createGain();
@@ -59,8 +57,20 @@ function startAudio(){
   droneOsc.connect(droneGain);
   droneGain.connect(audioCtx.destination);
   droneOsc.start();
-  updateAudio();
-  startBtn.textContent='The sea is on';
+}
+
+// the start button is a real toggle: on resumes the audio clock, off suspends it
+function setSea(on){
+  audioOn=on;
+  if(on){
+    if(!audioCtx)buildAudio();
+    else if(audioCtx.state==='suspended')audioCtx.resume();
+    updateAudio();
+  }else if(audioCtx){
+    audioCtx.suspend();
+  }
+  startBtn.textContent=on?'Pause the sea':'Start the sea';
+  info.textContent=on?'The sea is on. Slide the moon to change the tide.':'The sea is paused. Click the water to drop a note.';
 }
 
 // the drone follows the moon slider; the beat swell in onTideBeat is the only other thing that moves its gain
@@ -74,12 +84,12 @@ function updateAudio(){
   droneOsc.frequency.setTargetAtTime(55+p*10,t,0.2);
   g.cancelScheduledValues(t);
   g.setValueAtTime(g.value,t);
-  g.setTargetAtTime(baseLevel,t,0.2);
+  g.setTargetAtTime(audioOn?baseLevel:0,t,0.2);
 }
 
 // glideFrom (optional): start higher and slide down to the pitch, like a drop falling through water
 function playBlip(pitch,vol=0.2,decay=0.5,glideFrom=0){
-  if(!audioCtx)return;
+  if(!audioCtx||!audioOn)return;
   const t=audioCtx.currentTime;
   const osc=audioCtx.createOscillator();
   const gain=audioCtx.createGain();
@@ -113,19 +123,15 @@ const BOB_AMP=3;
 const SEPARATION=11;
 const SIDE_CLOSE=14;
 const MIN_GAP=12;
-const NUDGE_SPEED=40;
+const NUDGE_SPEED=70;
 const EDGE_KEEP=4;
-const SEPARATE_PASSES=2;
+const SEPARATE_PASSES=3;
 const MAX_WAVE=14+34;
 const SAME_DEPTH=4;
 const SEA_LEVEL=0.55;
 const PENTATONIC=[0,2,4,7,9];
 const TRAIL_LEN=12;
 const BOTTOM_KEEP=8;
-// bottom-edge lanes: each new note takes the floor row that is emptiest, counting dots close to it sideways too
-const LANES=4;
-const LANE_GAP=14;
-const LANE_SPREAD=40;
 let time=0;
 let lastFrame=null;
 let beatClock=0;
@@ -147,7 +153,7 @@ function surfaceY(x,t){
 
 function noteOnScreen(n){return n.x>=0&&n.x<=width;}
 
-// keep a dot between just under the surface and its lane floor; the bob is added after this, so it moves freely
+// keep a dot between just under the surface and the shared floor; the bob is added after this, so it moves freely
 function clampY(n,y){
   const lo=surfaceY(n.x,time)+4;
   const hi=n.floor;
@@ -167,22 +173,28 @@ function snapToPentatonic(hz){
 }
 
 // close, overlapping dots slide apart sideways only (draw() resets y each frame, so x is the axis that sticks)
+// bottom-edge dots share one floor and bob in a narrow band, so they get a wider reach: they start pushing apart sooner and harder
+// a few passes per frame spread a stack within about a second
 function separateNotes(dt){
   crowded=0;
+  const bottomLine=height-BOTTOM_KEEP-SEPARATION*2;
   for(let pass=0;pass<SEPARATE_PASSES;pass++){
     const maxPush=NUDGE_SPEED*dt/SEPARATE_PASSES;
     for(let i=0;i<notes.length;i++){
       for(let j=i+1;j<notes.length;j++){
         const a=notes[i],b=notes[j];
-        if(Math.abs(a.y-b.y)>=SEPARATION)continue;
+        const bottom=a.y>bottomLine||b.y>bottomLine;
+        const reachY=bottom?SEPARATION*2:SEPARATION;
+        const reachX=bottom?SIDE_CLOSE*1.5:SIDE_CLOSE;
+        if(Math.abs(a.y-b.y)>=reachY)continue;
         const dx=a.x-b.x;
         const gap=Math.abs(dx);
-        if(gap>=SIDE_CLOSE)continue;
+        if(gap>=reachX)continue;
         if(pass===0)crowded++;
         const left=dx<=0?a:b;
         const right=left===a?b:a;
         if(left.speed>right.speed)[left.speed,right.speed]=[right.speed,left.speed];
-        const push=maxPush*(1-gap/SIDE_CLOSE);
+        const push=maxPush*(1-gap/reachX);
         const room=Math.max(0,left.x-EDGE_KEEP);
         const leftMove=Math.min(push/2,room);
         left.x-=leftMove;
@@ -202,40 +214,27 @@ function countSameDepth(){
   return n;
 }
 
-// picks the bottom lane for a drop at x: a lane costs 1 per note in it, plus 3 more for each note in it near x
-function pickLane(x){
-  let best=0,bestScore=Infinity;
-  for(let l=0;l<LANES;l++){
-    let score=0;
-    for(const n of notes){
-      if(n.lane!==l)continue;
-      score+=1;
-      if(Math.abs(n.x-x)<LANE_SPREAD)score+=3;
-    }
-    if(score<bestScore){bestScore=score;best=l;}
-  }
-  return best;
-}
-
 function addRipple(x,y){
   ripples.push({x:x,y:y,age:0});
   if(ripples.length>MAX_RIPPLES)ripples.shift();
 }
 
-// on every tide beat the moon flashes, the drone swells and each note in view is softly re-pinged
+// on every tide beat the moon flashes and the notes ripple; the drone swell and soft re-pings only sound while the sea is on
 // flash and swell share this one clock, so you see and hear the same beat
 function onTideBeat(){
   moonFlash=1;
-  if(!audioCtx)return;
-  const t=audioCtx.currentTime;
-  const g=droneGain.gain;
-  g.cancelScheduledValues(t);
-  g.setValueAtTime(g.value,t);
-  g.setTargetAtTime(baseLevel*1.5,t,0.08);
-  g.setTargetAtTime(baseLevel*0.5,t+0.35,0.6);
+  const sounding=!!(audioCtx&&audioOn);
+  if(sounding){
+    const t=audioCtx.currentTime;
+    const g=droneGain.gain;
+    g.cancelScheduledValues(t);
+    g.setValueAtTime(g.value,t);
+    g.setTargetAtTime(baseLevel*1.5,t,0.08);
+    g.setTargetAtTime(baseLevel*0.5,t+0.35,0.6);
+  }
   for(const note of notes){
     if(!noteOnScreen(note))continue;
-    playBlip(note.pitch,0.05,0.8);
+    if(sounding)playBlip(note.pitch,0.05,0.8);
     note.flash=1;
     addRipple(note.x,note.y);
   }
@@ -368,10 +367,8 @@ function draw(now){
     note.depth+=(note.targetDepth-note.depth)*Math.min(1,dt*SINK_RATE);
     // settle inside the surface-and-floor range first, then add the bob
     const base=clampY(note,surfaceY(note.x,time)+note.depth);
-    const rawBob=Math.sin(time*1.3+note.bobPhase)*BOB_AMP;
-    // a dot resting on its lane floor may only bob up, so it never dips into the lane below and stacks there
-    const atFloor=base>=note.floor-0.5;
-    const bob=atFloor?-Math.abs(rawBob):rawBob;
+    // the bob moves freely both ways; the final clamp keeps the dot inside the surface and the canvas
+    const bob=Math.sin(time*1.3+note.bobPhase)*BOB_AMP;
     note.y=Math.min(height-BOTTOM_KEEP,Math.max(surfaceY(note.x,time)+4,base+bob));
     // leave a short glowing trail of where the note has been
     note.trailT=(note.trailT||0)-dt;
@@ -426,14 +423,25 @@ function draw(now){
   ctx.globalAlpha=1;
   ctx.textAlign='left';
 
-  // press D to show the crowding readout: close pairs, same-depth pairs and the dot count
+  // press D to show the crowding readout as a small tidy pill: close pairs, same-depth pairs, dot count and live tide speed
   if(showDebug){
-    const dbg='close pairs: '+crowded+'  same depth: '+sameDepth+'  dots: '+notes.length;
-    ctx.font='12px monospace';
-    ctx.textAlign='right';
+    const bpm=Math.round(beatsPerMinute());
+    const dbg='close pairs '+crowded+' | same depth '+sameDepth+' | dots '+notes.length+' | '+bpm+' bpm';
+    ctx.font='12px sans-serif';
+    const tw=ctx.measureText(dbg).width;
+    const bx=width-tw-24;
+    const by=height-32;
+    ctx.globalAlpha=1;
+    ctx.fillStyle='rgba(8,20,38,0.82)';
+    ctx.beginPath();
+    if(ctx.roundRect)ctx.roundRect(bx,by,tw+16,22,8);
+    else ctx.rect(bx,by,tw+16,22);
+    ctx.fill();
     ctx.fillStyle=(crowded>0||sameDepth>0)?'#ffb3b3':'#b3ffc8';
-    ctx.fillText(dbg,width-8,height-8);
     ctx.textAlign='left';
+    ctx.textBaseline='middle';
+    ctx.fillText(dbg,bx+8,by+11);
+    ctx.textBaseline='alphabetic';
   }
 
   requestAnimationFrame(draw);
@@ -450,7 +458,7 @@ canvas.addEventListener('mouseleave',()=>{
 });
 
 canvas.addEventListener('click',(e)=>{
-  if(!audioCtx)startAudio();
+  if(!audioOn)setSea(true);
   const rect=canvas.getBoundingClientRect();
   const x=e.clientX-rect.left;
   const y=e.clientY-rect.top;
@@ -488,15 +496,12 @@ canvas.addEventListener('click',(e)=>{
   const pitch=snapToPentatonic(220*Math.pow(2,(1-rel)*2.5));
   const glideFrom=plunge>0?pitch*1.4:0;
   playBlip(pitch,0.2,0.5,glideFrom);
-  // each note takes the emptiest bottom lane near its drop point, so dots that sink to the floor sit apart
-  const lane=pickLane(x);
   notes.push({
     x:x,
     depth:START_DEPTH,
     targetDepth:targetDepth,
     y:surf+START_DEPTH,
-    lane:lane,
-    floor:floor-lane*LANE_GAP,
+    floor:floor,
     speed:NOTE_SPEED*(0.85+Math.random()*0.3),
     bobPhase:Math.random()*Math.PI*2,
     pitch:pitch,
@@ -533,7 +538,7 @@ document.addEventListener('keydown',(e)=>{
   if(e.key==='d'||e.key==='D')showDebug=!showDebug;
 });
 
-startBtn.addEventListener('click',startAudio);
+startBtn.addEventListener('click',()=>setSea(!audioOn));
 phaseSlider.addEventListener('input',()=>{
   updateAudio();
   updateLabel();
