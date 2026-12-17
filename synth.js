@@ -47,12 +47,13 @@ function updateTempo(){
 }
 
 // builds the audio graph once; after that the sea is only suspended and resumed
+// the drone is a triangle wave at 110 Hz, so small laptop and phone speakers can actually play the moon's heartbeat
 function buildAudio(){
   audioCtx=new (window.AudioContext||window.webkitAudioContext)();
   droneOsc=audioCtx.createOscillator();
   droneGain=audioCtx.createGain();
-  droneOsc.type='sine';
-  droneOsc.frequency.value=55;
+  droneOsc.type='triangle';
+  droneOsc.frequency.value=110;
   droneGain.gain.value=0;
   droneOsc.connect(droneGain);
   droneGain.connect(audioCtx.destination);
@@ -81,16 +82,16 @@ function updateAudio(){
   const t=audioCtx.currentTime;
   const g=droneGain.gain;
   baseLevel=0.02+p*0.18;
-  droneOsc.frequency.setTargetAtTime(55+p*10,t,0.2);
+  droneOsc.frequency.setTargetAtTime(110+p*10,t,0.2);
   g.cancelScheduledValues(t);
   g.setValueAtTime(g.value,t);
   g.setTargetAtTime(audioOn?baseLevel:0,t,0.2);
 }
 
 // glideFrom (optional): start higher and slide down to the pitch, like a drop falling through water
-// blips only play while the sea is on AND the audio clock is actually running, so nothing queues up during a pause
+// blips only need the sea switched on: a brand-new AudioContext can sit in 'suspended' for a moment, and checking its state would swallow the very first note
 function playBlip(pitch,vol=0.2,decay=0.5,glideFrom=0){
-  if(!audioCtx||!audioOn||audioCtx.state!=='running')return;
+  if(!audioCtx||!audioOn)return;
   const t=audioCtx.currentTime;
   const osc=audioCtx.createOscillator();
   const gain=audioCtx.createGain();
@@ -222,7 +223,7 @@ function addRipple(x,y){
 // flash and swell share this one clock, so you see and hear the same beat
 function onTideBeat(){
   moonFlash=1;
-  const sounding=!!(audioCtx&&audioOn&&audioCtx.state==='running');
+  const sounding=!!(audioCtx&&audioOn);
   if(sounding){
     const t=audioCtx.currentTime;
     const g=droneGain.gain;
