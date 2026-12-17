@@ -134,6 +134,12 @@ const PENTATONIC=[0,2,4,7,9];
 const TRAIL_LEN=12;
 const BOTTOM_KEEP=8;
 const ROW_SPREAD=8;
+// dots within this many pixels of the bottom edge form the shared bottom row
+const ROW_BAND=40;
+// the bottom row alternates between two fixed lanes this far apart, so neighbours can never sit on top of each other
+const LANE_GAP=13;
+// a click that lands in the water makes a bigger splash ring than the small ones notes make on their own
+const CLICK_RIPPLE_SIZE=1.8;
 let time=0;
 let lastFrame=null;
 let beatClock=0;
@@ -151,6 +157,9 @@ function surfaceY(x,t){
 }
 
 function noteOnScreen(n){return n.x>=0&&n.x<=width;}
+
+// a dot belongs to the bottom row when it sits in the band just above the bottom edge
+function isBottomRow(n){return n.y>height-ROW_BAND;}
 
 // keep a dot between just under the surface and the shared floor; the bob is added after this, so it moves freely
 function clampY(n,y){
@@ -175,13 +184,12 @@ function snapToPentatonic(hz){
 // bottom-edge dots share one floor and bob in a narrow band, so they get a wider reach: they start pushing apart sooner and harder
 // a few passes per frame spread a stack within about a second
 function separateNotes(dt){
-  const bottomLine=height-BOTTOM_KEEP-SEPARATION*2;
   for(let pass=0;pass<SEPARATE_PASSES;pass++){
     const maxPush=NUDGE_SPEED*dt/SEPARATE_PASSES;
     for(let i=0;i<notes.length;i++){
       for(let j=i+1;j<notes.length;j++){
         const a=notes[i],b=notes[j];
-        const bottom=a.y>bottomLine||b.y>bottomLine;
+        const bottom=isBottomRow(a)||isBottomRow(b);
         const reachY=bottom?SEPARATION*2:SEPARATION;
         const reachX=bottom?SIDE_CLOSE*1.5:SIDE_CLOSE;
         if(Math.abs(a.y-b.y)>=reachY)continue;
@@ -202,20 +210,28 @@ function separateNotes(dt){
   }
 }
 
-// the bottom row is a single line: sort its dots by x and ease each one right until it is at least MIN_GAP from the dot before it
-// this is one sweep, not per-note lanes, so a stack of five still fans out in a second or so
+// the bottom row is one line: sort its dots by x, then ease each one right so it is always at least MIN_GAP from the dot before it
+// the first dot never goes past the left edge, so no dot gets cut off there
+// then park them on two fixed lanes (even index on the floor, odd index one LANE_GAP higher), never above the surface
+// neighbours always sit on different lanes, and the spacing rule keeps same-lane dots apart
 function spreadBottomRow(dt){
-  const bottomLine=height-BOTTOM_KEEP-SEPARATION*2;
-  const row=notes.filter(n=>n.y>bottomLine&&noteOnScreen(n)).sort((a,b)=>a.x-b.x);
+  const row=notes.filter(n=>isBottomRow(n)&&noteOnScreen(n)).sort((a,b)=>a.x-b.x);
   const k=Math.min(1,dt*ROW_SPREAD);
-  for(let i=1;i<row.length;i++){
-    const want=Math.max(row[i].x,row[i-1].x+MIN_GAP);
-    row[i].x+=(want-row[i].x)*k;
+  for(let i=0;i<row.length;i++){
+    const left=i>0?row[i-1].x+MIN_GAP:EDGE_KEEP+6;
+    const want=Math.max(row[i].x,left);
+    row[i].x=Math.max(left,row[i].x+(want-row[i].x)*k);
+  }
+  for(let i=0;i<row.length;i++){
+    const floorY=Math.min(row[i].floor,height-BOTTOM_KEEP);
+    const laneY=Math.max(surfaceY(row[i].x,time)+4,floorY-(i%2)*LANE_GAP);
+    row[i].y=laneY;
   }
 }
 
-function addRipple(x,y){
-  ripples.push({x:x,y:y,age:0});
+// size scales the ring: clicks pass a bigger one so the splash reads clearly on the water
+function addRipple(x,y,size=1){
+  ripples.push({x:x,y:y,age:0,size:size});
   if(ripples.length>MAX_RIPPLES)ripples.shift();
 }
 
@@ -346,14 +362,21 @@ function draw(now){
   ctx.lineWidth=2;
   ctx.stroke();
 
+  // while the sea is paused the whole canvas dims a little, so the quiet state is visible at a glance
+  if(!audioOn){
+    ctx.fillStyle='rgba(5,13,24,0.28)';
+    ctx.fillRect(0,0,width,height);
+  }
+
   for(let i=ripples.length-1;i>=0;i--){
     const r=ripples[i];
     r.age+=dt;
     const k=r.age/0.8;
+    const s=r.size||1;
     ctx.strokeStyle=`rgba(180,220,255,${0.6*(1-k)})`;
     ctx.lineWidth=1.5;
     ctx.beginPath();
-    ctx.ellipse(r.x,r.y,4+k*24,2+k*8,0,0,Math.PI*2);
+    ctx.ellipse(r.x,r.y,(4+k*24)*s,(2+k*8)*s,0,0,Math.PI*2);
     ctx.stroke();
     if(r.age>=0.8)ripples.splice(i,1);
   }
@@ -499,7 +522,7 @@ canvas.addEventListener('click',(e)=>{
     notes.shift();
     overflow='Oldest note sank. ';
   }
-  addRipple(x,surf);
+  addRipple(x,surf,CLICK_RIPPLE_SIZE);
   const splash=plunge>0?'Splash! ':'';
   // while paused the note is dropped silently, so say so instead of implying it sounds
   const quiet=audioOn?'':'Paused, silent until Start. ';
